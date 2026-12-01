@@ -20,13 +20,15 @@
  *   不提供可照抄的回复（缓存里有描述也不看）。开关脚本：
  *   scripts\vision-on.cmd / vision-off.cmd（关时顺手 POST /shutdown 停 sidecar）。
  *
- * 协议细节见 sidecar 文件头；等待上限 180s（v2.09c），超时不杀 sidecar 任务，
- * 结果照常落缓存，下次必命中。
+ * 协议细节见 sidecar 文件头；默认等 180s，私聊异步看图等服务回执。
+ * 等待提前结束后，已启动的推理仍可写缓存。
  */
 
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { request as requestHttp } from 'node:http';
+import { request as requestHttps } from 'node:https';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -43,6 +45,8 @@ const REPO = (() => {
 
 export const VISION_MODEL = 'onnx-community/Qwen2-VL-2B-Instruct';
 export const VISION_CACHE_LIMIT = 200;
+export const INBOUND_VISION_WAIT_MS = 5_000;
+const IMAGE_REFERENCE_TTL_MS = 5 * 60_000;
 // 等待上限 180s（v2.09c）：冷加载 15s + 大图预处理 + 64 token 在 CPU 上可能要几分钟
 function waitCapMs() {
     const n = Number(process.env.DSH_VISION_WAIT_CAP_MS);
@@ -91,6 +95,23 @@ export function rememberImage(chatId, path) {
         lastImage.set(String(chatId), path);
 }
 
+export async function describeImageReference(recent, text, now, replyId, wait) {
+    if (!recent || now - recent.at > IMAGE_REFERENCE_TTL_MS) return '';
+    if (replyId !== undefined && String(replyId) !== String(recent.messageId)) return '';
+    const question = String(text).trim().split('\n').at(-1)?.trim();
+    if (!/^(?:(?:这(?:个|张图|图)?|刚才那(?:张|个)(?:图)?|图里)(?:是|有|画的(?:是)?)?(?:什么|啥)(?:东西|啊|呀|呢|嘛)?|(?:有|我发了|发了)(?:张|一张)?图片(?:啊|呀|呢)?)[？?!！。\s]*$/u.test(question ?? ''))
+        return '';
+    if (wait) {
+        recent.referenced = true;
+        if (!recent.annotation) await recent.prepared?.catch(() => undefined);
+    }
+    const cached = recent.path && await cachedImage(recent.path);
+    const details = cached
+        ? '[图片:' + recent.path + ']（画面识别：' + cached + '）'
+        : recent.annotation || (recent.path ? unseenImageAnnotation(recent.path) : '（图片仍在读取，画面尚不可见）');
+    return '[同一私聊刚收到的图片] ' + details;
+}
+
 // v2.31 眼睛开关：状态文件缺失/解析失败 = 关（默认关，老板要省内存）
 function statePath() {
     return join(MEDIA_DIR, 'vision-state.json');
@@ -115,6 +136,17 @@ async function readCache() {
 
 function cacheKey(path, mtimeMs) {
     return String(path) + '|' + Number(mtimeMs) || 0;
+}
+
+async function cachedImage(path) {
+    if (!visionEnabled()) return '';
+    try {
+        const key = cacheKey(path, (await stat(path)).mtimeMs);
+        return (await readCache())[key] ?? '';
+    }
+    catch {
+        return '';
+    }
 }
 
 async function getHealth(timeoutMs = 1200) {
@@ -214,10 +246,36 @@ async function ensureSidecar(log = () => { }) {
 }
 
 async function postDescribe(body, timeoutMs) {
-    const res = await fetch(endpointUrl() + '/describe', {
+    const url = endpointUrl() + '/describe';
+    const payload = JSON.stringify(body);
+    const headers = { 'content-type': 'application/json' };
+    if (timeoutMs === null) {
+        // Node fetch also limits time before response headers. This path
+        // follows the vision service's own completion and error signals.
+        const send = new URL(url).protocol === 'https:' ? requestHttps : requestHttp;
+        return await new Promise((resolve, reject) => {
+            const req = send(url, { method: 'POST', headers: { ...headers, 'content-length': Buffer.byteLength(payload) } }, async res => {
+                try {
+                    if (res.statusCode < 200 || res.statusCode >= 300) {
+                        res.resume();
+                        throw new Error('http ' + res.statusCode);
+                    }
+                    res.setEncoding('utf8');
+                    let json = '';
+                    for await (const chunk of res) json += chunk;
+                    resolve(JSON.parse(json));
+                } catch (error) {
+                    reject(error);
+                }
+            });
+            req.on('error', reject);
+            req.end(payload);
+        });
+    }
+    const res = await fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
+        headers,
+        body: payload,
         signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok)
@@ -251,7 +309,7 @@ export function noteImage(chatId, path, log = () => { }) {
  * background=true: fire the describe without waiting (cache warmer contract:
  * callers get { error: 'pending' } immediately, result lands in the cache).
  */
-export async function describeImage(path, { background = false, log = () => { } } = {}) {
+export async function describeImage(path, { background = false, log = () => { }, waitMs } = {}) {
     if (!visionEnabled())
         return disabledResult();
     let key = '';
@@ -273,28 +331,41 @@ export async function describeImage(path, { background = false, log = () => { } 
         })().catch(() => undefined);
         return { error: 'pending' }; // caller does not wait
     }
-    if (!(await ensureSidecar(log)))
-        return { error: '视觉模型不可用' };
+    const deadline = waitMs == null ? null : Date.now() + waitMs;
+    let timer;
+    const pending = { error: 'vision_pending', pending: true };
     try {
-        return await postDescribe({ path, wait: true }, waitCapMs());
+        const run = async () => {
+            if (!(await ensureSidecar(log))) return { error: '视觉模型不可用' };
+            const remaining = deadline === null ? (waitMs === null ? null : waitCapMs()) : deadline - Date.now();
+            if (remaining !== null && remaining <= 0) return pending;
+            return await postDescribe({ path, wait: true }, remaining);
+        };
+        if (deadline === null) return await run();
+        return await Promise.race([run(), new Promise(resolve => {
+            timer = setTimeout(resolve, waitMs, pending);
+        })]);
     }
     catch (error) {
         // the sidecar job keeps running past a client timeout and lands in the
         // cache, so a retry (next turn / qq_look) returns instantly
         if (error?.name === 'TimeoutError')
-            return { error: 'vision_pending', pending: true };
+            return pending;
         return { error: '视觉服务没响应' };
+    }
+    finally {
+        clearTimeout(timer);
     }
 }
 
 /** Tool entry: describe a given path or the newest image of a chat. */
-export async function lookImage(chatId, path = '', log) {
+export async function lookImage(chatId, path = '', log, waitMs) {
     if (!visionEnabled())
         return disabledResult();
     const target = typeof path === 'string' && path !== '' ? path : (lastImage.get(String(chatId)) ?? '');
     if (target === '')
         return { error: '这个会话最近没有图' };
-    return await describeImage(target, { log });
+    return await describeImage(target, { log, waitMs });
 }
 
 /** Test seams. */

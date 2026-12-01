@@ -43,6 +43,7 @@ const REPO = (() => {
 
 export const VISION_MODEL = 'onnx-community/Qwen2-VL-2B-Instruct';
 export const VISION_CACHE_LIMIT = 200;
+const LOCAL_VISION_MAX_EDGE = 448;
 
 // [dsh-p1] v2.59: 上传前缩到 1024 以内（1.15k×1.9k 的图要 35s，缩完 10s 级）
 const SHRINK_MAX = Number(process.env.DSH_VISION_SHRINK_MAX ?? 1024);
@@ -267,7 +268,12 @@ export function createVisionServer(opts = {}) {
         if (v === null)
             return { error: '视觉模型不可用' };
         const bytes = await readFile(path);
-        const image = await v.RawImage.fromBlob(new Blob([bytes]));
+        let image = await v.RawImage.fromBlob(new Blob([bytes]));
+        if (Math.max(image.width, image.height) > LOCAL_VISION_MAX_EDGE) {
+            image = image.width >= image.height
+                ? await image.resize(LOCAL_VISION_MAX_EDGE, null)
+                : await image.resize(null, LOCAL_VISION_MAX_EDGE);
+        }
         const messages = [{ role: 'user', content: [
             { type: 'image' },
             { type: 'text', text: '用一两句中文说清这张图里有什么（人物/动作/文字/场景）。' },

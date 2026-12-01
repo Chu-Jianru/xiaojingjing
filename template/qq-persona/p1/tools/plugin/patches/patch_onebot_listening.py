@@ -49,10 +49,10 @@ def expected(path: Path) -> str:
 
         old = '            dispatchFollowup: (chatId, text, role, nickname) => this.dispatchFollowup(chatId, text, role, nickname),'
         new = '            dispatchFollowup: (chatId, text, role, nickname, revision) => this.dispatchFollowup(chatId, text, role, nickname, revision),'
-        text = put(text, old, new, new.strip())
+        text = put(text, old, new, 'dispatchFollowup: (chatId, text, role, nickname, revision')
         old = '            interceptBusyTurn: (chatId, text, role, nickname, plain) => this.interceptBusyTurn(chatId, text, role, nickname, plain),'
         new = '            interceptBusyTurn: (chatId, text, role, nickname, plain, revision) => this.interceptBusyTurn(chatId, text, role, nickname, plain, revision),'
-        text = put(text, old, new, new.strip())
+        text = put(text, old, new, 'interceptBusyTurn: (chatId, text, role, nickname, plain, revision')
         anchor = '            reactionHint: chatId => reactionPolicy(this).hint(chatId),'
         text = put(text, anchor, anchor + '\n            listeningHint: (chatId, body, buffered) => listeningFor(this).hint(chatId, body, buffered),', 'listeningHint: (chatId, body, buffered) =>')
 
@@ -74,7 +74,7 @@ def expected(path: Path) -> str:
         text = put(text, anchor, '        listeningFor(this).adopt(chatId, listeningRevision);\n' + anchor, 'listeningFor(this).adopt(chatId, listeningRevision);')
         old = '    async interceptBusyTurn(chatId, text, role, nickname, plain) {'
         new = '    async interceptBusyTurn(chatId, text, role, nickname, plain, listeningRevision) {'
-        text = put(text, old, new, new)
+        text = put(text, old, new, 'async interceptBusyTurn(chatId, text, role, nickname, plain, listeningRevision')
         text = text.replace('            this.steerMessage(chatId, text);', '            this.steerMessage(chatId, text, listeningRevision);')
         text = text.replace('        await this.dispatchFollowup(chatId, text, role, nickname);', '        await this.dispatchFollowup(chatId, text, role, nickname, listeningRevision);')
 
@@ -112,6 +112,9 @@ def expected(path: Path) -> str:
         listeningBuffered: event.dshListeningReleased === true,
         listeningMergedIds: Array.isArray(event.dshListeningMergedIds) ? event.dshListeningMergedIds.map(String) : [],"""
         text = put(text, anchor, new, 'listeningBuffered: event.dshListeningReleased === true,')
+        anchor = '        listeningBuffered: event.dshListeningReleased === true,'
+        new = anchor + '\n        listeningForcedRelease: event.dshListeningForcedRelease === true,'
+        text = put(text, anchor, new, 'listeningForcedRelease: event.dshListeningForcedRelease === true,')
         anchor = '        // [dsh-p1] reaction context: break repeated face/sticker-only replies.'
         new = """        const listeningHint = this.ctx.listeningHint?.(chatId, inbound.text, inbound.listeningBuffered) ?? '';
         if (listeningHint !== '') final = listeningHint + '\\n' + final;

@@ -1,4 +1,6 @@
 /** Private conversation listening. Status notices are hints, never user text. */
+import { visionEnabled } from './vision.js';
+
 const controllers = new WeakMap();
 const TYPING_TTL = 8_000;
 const HOLD_CAP = 25_000;
@@ -6,6 +8,11 @@ const HOLD_CAP = 25_000;
 function messageText(event) {
     return typeof event.raw_message === 'string' ? event.raw_message
         : (event.message ?? []).filter(p => p.type === 'text').map(p => String(p.data?.text ?? '')).join('');
+}
+
+function hasImage(event) {
+    return Array.isArray(event?.message)
+        && event.message.some(seg => seg?.type === 'image' && String(seg.data?.sub_type ?? seg.data?.['sub-type']) !== '1');
 }
 
 export function isBackchannel(text) {
@@ -27,8 +34,9 @@ export function typingNotice(event, selfId = '') {
 }
 
 export class PrivateListening {
-    constructor({ deliver, held = () => {}, log = () => {}, now = Date.now, schedule = setTimeout, cancel = clearTimeout, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
-        Object.assign(this, { deliver, held, log, now, schedule, cancel, sleep });
+    constructor({ deliver, held = () => {}, log = () => {}, now = Date.now, schedule = setTimeout, cancel = clearTimeout,
+        sleep = ms => new Promise(r => setTimeout(r, ms)), canHoldImage = visionEnabled } = {}) {
+        Object.assign(this, { deliver, held, log, now, schedule, cancel, sleep, canHoldImage });
         this.chats = new Map();
         this.stopped = false;
     }
@@ -81,8 +89,14 @@ export class PrivateListening {
         if (!isBackchannel(text)) this.invalidate(s);
         event.dshListeningRevision = s.revision;
         const plain = !text.includes('[CQ:') && (!Array.isArray(event.message) || event.message.every(p => p.type === 'text'));
-        if (!plain || immediate || /^\s*\/[A-Za-z]/.test(text)) {
-            await this.flush(chatId);
+        const simpleImage = hasImage(event) && event.message.every(p => p?.type === 'text' || p?.type === 'image')
+            && this.canHoldImage();
+        if ((!plain && !simpleImage) || immediate || /^\s*\/[A-Za-z]/.test(text)) {
+            if (s.batch.some(hasImage) && !/^\s*\/ocr\b/i.test(text)) {
+                void this.flush(chatId).catch(e => this.log('warn', 'private listening release: ' + String(e.message)));
+            } else {
+                await this.flush(chatId, { forced: true });
+            }
             return false;
         }
         if (!s.batch.length) s.firstHeldAt = this.now();
@@ -106,7 +120,7 @@ export class PrivateListening {
         s.timer?.unref?.();
     }
 
-    async flush(chatId) {
+    async flush(chatId, { forced = false } = {}) {
         const s = this.state(chatId);
         this.cancel(s.timer);
         s.timer = null;
@@ -115,8 +129,14 @@ export class PrivateListening {
         s.batch = [];
         const last = batch.at(-1);
         const text = batch.map(e => String(e.raw_message ?? '')).join('\n');
-        const merged = { ...last, raw_message: text, message: [{ type: 'text', data: { text } }],
+        const containsImage = batch.some(hasImage);
+        const message = containsImage ? batch.flatMap((entry, index) => [
+            ...(index ? [{ type: 'text', data: { text: '\n' } }] : []),
+            ...(entry.message?.length ? entry.message : [{ type: 'text', data: { text: entry.raw_message ?? '' } }]),
+        ]) : [{ type: 'text', data: { text } }];
+        const merged = { ...last, raw_message: text, message,
             dshListeningReleased: true, dshFragmentReleased: true,
+            dshListeningForcedRelease: forced,
             dshListeningRevision: last.dshListeningRevision ?? s.revision, dshListeningMergedIds: batch.map(e => String(e.message_id)) };
         await this.deliver(merged);
     }

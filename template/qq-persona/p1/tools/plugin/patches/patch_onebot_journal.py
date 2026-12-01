@@ -16,7 +16,7 @@ MODULES = Path(__file__).resolve().parent.parent / 'modules'
 SETTINGS = REPO / 'bot-home/media/onebot/journal-settings.json'
 
 IMPORT_BRIDGE = "import { journalFor, observeJournal, journalSessionEvent, startJournal, stopJournal } from './journal-runner.js';"
-IMPORT_TOOLS = "import { journalFor } from './journal-runner.js';\nimport { isOwnerJournalTurn, isOwnerStatusTurn } from './journal.js';"
+IMPORT_TOOLS = "import { journalFor } from './journal-runner.js';\nimport { isOwnerJournalTurn, isOwnerStatusTurn, readQzoneComments } from './journal.js';"
 
 TOOLS = """    // [dsh-p1] journal tools: owner DM only; automatic writing uses a separate session.
     const ownerJournal = exec => {
@@ -48,11 +48,11 @@ TOOLS = """    // [dsh-p1] journal tools: owner DM only; automatic writing uses 
     }));
     register(defineTool({
         name: 'qq_post_status',
-        description: '自己的QQ空间说说，默认好友可见。老大在私聊/群聊要求发布不受自主次数与间隔限制；其他人也可以请求，结合关系、内容和自己的意愿决定，亲近的人更容易答应，非老大仍受发布节奏限制。preview构思不发，read仅查已公开记录，publish发布确定正文（最多180字），idea保存适合公开的自己的念头供平时自主分享，不立即发。不能泄露他人隐私、复制日记或编经历；只有published并有tid才算成功，unknown不重发。',
+        description: '自己的QQ空间说说，默认好友可见。comments 只供老大私聊，查询自己最近说说的评论及可见回复。老大在私聊/群聊要求发布不受自主次数与间隔限制；其他人也可以请求，结合关系、内容和自己的意愿决定，亲近的人更容易答应，非老大仍受发布节奏限制。preview构思不发，read仅查已公开记录，publish发布确定正文（最多180字），idea保存适合公开的自己的念头供平时自主分享，不立即发。不能泄露他人隐私、复制日记或编经历；只有published并有tid才算成功，unknown不重发。',
         parameters: {
-            action: { type: 'string', required: true, enum: ['read', 'preview', 'publish', 'idea'] },
+            action: { type: 'string', required: true, enum: ['read', 'preview', 'publish', 'idea', 'comments'] },
             text: { type: 'string', description: 'publish时的正文，不带内部说明和发送回执' },
-            limit: { type: 'number', description: 'read条数，默认3，最多10' },
+            limit: { type: 'number', description: 'read或comments查看的说说数，默认3；read最多10，comments最多5' },
         },
         output: sendOutput(),
         isConcurrencySafe: () => false,
@@ -62,6 +62,10 @@ TOOLS = """    // [dsh-p1] journal tools: owner DM only; automatic writing uses 
             const chatId = bridge.chatForSession?.(sessionId);
             const chat = bridge.chats?.get(chatId);
             if (!chat || !['admin', 'member'].includes(chat.activeTurnRole)) throw new Error('status_chat_turn_required');
+            if (a.action === 'comments') {
+                if (!isOwnerJournalTurn(bridge, sessionId)) throw new Error('空间评论只能在老大私聊里查询');
+                return await readQzoneComments((action, params) => bridge.guardedConnectionCall(action, params), a.limit);
+            }
             if (bridge.deps.config.inject?.intercepting) throw new Error('journal_dry_run');
             const journal = journalFor(bridge);
             const ownerRequested = isOwnerStatusTurn(bridge, sessionId);
@@ -104,7 +108,8 @@ def expected(path: Path) -> str:
         text = insert(text, anchor, '        this.ctx.observeJournal?.(inbound);\n' + anchor, 'this.ctx.observeJournal?.(inbound);')
     elif path.name == 'tools.js':
         anchor = "import { lookImage } from './vision.js';"
-        text = text.replace("import { isOwnerJournalTurn } from './journal.js';", "import { isOwnerJournalTurn, isOwnerStatusTurn } from './journal.js';")
+        text = re.sub(r"import \{ isOwnerJournalTurn(?:, isOwnerStatusTurn)? \} from '\./journal\.js';",
+                      "import { isOwnerJournalTurn, isOwnerStatusTurn, readQzoneComments } from './journal.js';", text)
         text = insert(text, anchor, anchor + '\n' + IMPORT_TOOLS, IMPORT_TOOLS)
         anchor = "    register(defineTool({\n        name: 'qq_napcat_api',"
         if "name: 'qq_diary'" in text:

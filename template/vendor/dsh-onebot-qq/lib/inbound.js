@@ -25,7 +25,7 @@ import { renderProfileBlock } from './profiles.js';
 import { transcribeVoice, nativeTranscript } from './voice-fallback.js';
 import { renderCommitments } from './companionship.js';
 import { noteForAutoLearn } from './auto-learn.js';
-import { noteImage, lookImage, rememberImage, unseenImageAnnotation } from './vision.js';
+import { noteImage, lookImage, rememberImage, unseenImageAnnotation, describeImageReference, INBOUND_VISION_WAIT_MS } from './vision.js';
 import { ocrImageFile } from './ocr.js';
 import { matchSticker } from './sticker-index.js';
 import { recallHotMemes } from './meme-recall.js';
@@ -96,6 +96,7 @@ export function normalizeOneBot11(event) {
         groupBatch: event[GROUP_BATCH],
         listeningRevision: Number.isInteger(event.dshListeningRevision) ? event.dshListeningRevision : undefined,
         listeningBuffered: event.dshListeningReleased === true,
+        listeningForcedRelease: event.dshListeningForcedRelease === true,
         listeningMergedIds: Array.isArray(event.dshListeningMergedIds) ? event.dshListeningMergedIds.map(String) : [],
         catchupSaidAtMs: event.catchup === true ? (Number(event?.time) || 0) * 1000 : 0,
     };
@@ -292,7 +293,21 @@ export class InboundPipeline {
             currentTrace()?.emit('command', { ok: true, reason: TRACE_REASONS.inboundCommand });
             return;
         }
-        const body = await this.ctx.buildBody(inbound.text, inbound.media, chatId, inbound.messageId);
+        // [dsh-p1] Keep a direct image visible to private follow-ups during recognition.
+        const imageSettings = kind === 'private' && !inbound.catchup ? this.ctx.getSettings?.(chatId) : null;
+        const latestImage = imageSettings && inbound.media.findLast(ref => ref.kind === 'image');
+        const waitForVision = inbound.listeningBuffered && !inbound.listeningForcedRelease;
+        const imageArrival = latestImage ? { ref: latestImage, messageId: inbound.messageId, at: this.now(),
+            waitMs: waitForVision ? null : INBOUND_VISION_WAIT_MS } : null;
+        if (imageArrival) imageSettings.recentInboundImage = imageArrival;
+        const prepared = this.ctx.buildBody(inbound.text, inbound.media, chatId, inbound.messageId);
+        if (imageArrival) imageArrival.prepared = prepared;
+        const body = await prepared;
+        // An image-only bubble and its subsequent question need one reply.
+        if (imageArrival?.referenced && inbound.replyId === undefined && inbound.forwardId === undefined
+            && /^\s*(?:\[图片\]\s*)+$/.test(inbound.text)) return true;
+        const imageReference = imageSettings && inbound.media.length === 0 && inbound.forwardId === undefined
+            ? await describeImageReference(imageSettings.recentInboundImage, inbound.text, this.now(), inbound.replyId, waitForVision) : '';
         let quote = '';
         if (inbound.replyId !== undefined) {
             quote = await this.ctx.expandQuote(inbound.replyId);
@@ -322,7 +337,7 @@ export class InboundPipeline {
         // forged prefix lines, restricted-member tags and system-prompt-like text
         // stay pure data. The framework-generated group prefix and
         // RESTRICTED_PREFIX remain outside — the only trusted metadata.
-        const content = [forward, quote, body].filter(part => part !== '').join('\n');
+        const content = [forward, quote, imageReference, body].filter(part => part !== '').join('\n');
         if (content.trim() === '') {
             // pipeline-hooks.md #17: this drop used to be fully silent.
             this.ctx.log('debug', '消息展开后无有效文本内容，已丢弃: ' + chatId);
@@ -521,6 +536,9 @@ export class InboundPipeline {
             const autoOcr = ref.kind === 'image' && ocrBudget > 0;
             if (autoOcr) ocrBudget -= 1;
             const annotation = await this.resolveMediaRef(ref, chatId, messageId, { autoOcr });
+            const recentImage = ref.kind === 'image' && chatId.startsWith('private:') && this.ctx.getSettings(chatId).recentInboundImage;
+            if (recentImage?.ref === ref)
+                recentImage.annotation = annotation || '（刚才的图片读取失败，画面不可见）';
             if (idx >= 0 && annotation !== '') {
                 out = out.slice(0, idx) + annotation + out.slice(idx + placeholder.length);
             }
@@ -571,6 +589,9 @@ export class InboundPipeline {
                 settings.lastImagePath = resolved.path;
                 settings.pendingImageRef = undefined;
                 rememberImage(chatId, resolved.path);
+                const recentImage = settings.recentInboundImage;
+                if (recentImage?.ref === ref) recentImage.path = resolved.path;
+                const photoWait = recentImage?.ref === ref ? recentImage.waitMs : INBOUND_VISION_WAIT_MS;
                 let autoVision = false;
                 if (options.autoOcr !== false) {
                     const sticker = await this.tryMatchSticker(resolved.path);
@@ -589,7 +610,7 @@ export class InboundPipeline {
                         // [dsh-p1] v2.61: 别让 OCR 抢跑——先等画面描述，字只作补充
                         // （否则她只会念到一个 “K”，然后过一会儿才“哦原来是小白猪”）
                         try {
-                            const seenWithOcr = await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message));
+                            const seenWithOcr = autoVision && await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message), photoWait);
                             if (seenWithOcr && seenWithOcr.text)
                                 return '[图片:' + resolved.path + ']（你看过这张图，画的是：' + seenWithOcr.text + '；图里的字：' + ocr + '）';
                         }
@@ -603,7 +624,7 @@ export class InboundPipeline {
                 // noteImage, so this usually only pays the tail of it).
                 if (autoVision) {
                     try {
-                        const seen = await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message));
+                        const seen = await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message), photoWait);
                         if (seen && seen.text)
                             return '[图片:' + resolved.path + ']（你看过这张图，画的是：' + seen.text + '）';
                     }

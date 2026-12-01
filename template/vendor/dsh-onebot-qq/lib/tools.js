@@ -50,7 +50,7 @@ import { sendReaction, isStickerSource, reactionArgs } from './reactions.js';
 import { stripMarkerResidue } from './outbound.js';
 import { isAdminTurn as isReactionOwnerTurn } from './agent-api.js';
 import { journalFor } from './journal-runner.js';
-import { isOwnerJournalTurn, isOwnerStatusTurn } from './journal.js';
+import { isOwnerJournalTurn, isOwnerStatusTurn, readQzoneComments } from './journal.js';
 import { classifyAgentAction, isAdminTurn, summarizeAgentParams, writeAgentAudit, executeFriendApproval,
     NAPCAT_AGENT_ACTIONS, MAX_AGENT_TEXT, MSG_AGENT_NOT_ADMIN, MSG_AGENT_DENIED, MSG_AGENT_NOT_WHITELIST
 } from './agent-api.js';
@@ -428,11 +428,11 @@ export function registerTools(ctx, bridge, connection, limits) {
     }));
     register(defineTool({
         name: 'qq_post_status',
-        description: '自己的QQ空间说说，默认好友可见。老大在私聊/群聊要求发布不受自主次数与间隔限制；其他人也可以请求，结合关系、内容和自己的意愿决定，亲近的人更容易答应，非老大仍受发布节奏限制。preview构思不发，read仅查已公开记录，publish发布确定正文（最多180字），idea保存适合公开的自己的念头供平时自主分享，不立即发。不能泄露他人隐私、复制日记或编经历；只有published并有tid才算成功，unknown不重发。',
+        description: '自己的QQ空间说说，默认好友可见。comments 只供老大私聊，查询自己最近说说的评论及可见回复。老大在私聊/群聊要求发布不受自主次数与间隔限制；其他人也可以请求，结合关系、内容和自己的意愿决定，亲近的人更容易答应，非老大仍受发布节奏限制。preview构思不发，read仅查已公开记录，publish发布确定正文（最多180字），idea保存适合公开的自己的念头供平时自主分享，不立即发。不能泄露他人隐私、复制日记或编经历；只有published并有tid才算成功，unknown不重发。',
         parameters: {
-            action: { type: 'string', required: true, enum: ['read', 'preview', 'publish', 'idea'] },
+            action: { type: 'string', required: true, enum: ['read', 'preview', 'publish', 'idea', 'comments'] },
             text: { type: 'string', description: 'publish时的正文，不带内部说明和发送回执' },
-            limit: { type: 'number', description: 'read条数，默认3，最多10' },
+            limit: { type: 'number', description: 'read或comments查看的说说数，默认3；read最多10，comments最多5' },
         },
         output: sendOutput(),
         isConcurrencySafe: () => false,
@@ -442,6 +442,10 @@ export function registerTools(ctx, bridge, connection, limits) {
             const chatId = bridge.chatForSession?.(sessionId);
             const chat = bridge.chats?.get(chatId);
             if (!chat || !['admin', 'member'].includes(chat.activeTurnRole)) throw new Error('status_chat_turn_required');
+            if (a.action === 'comments') {
+                if (!isOwnerJournalTurn(bridge, sessionId)) throw new Error('空间评论只能在老大私聊里查询');
+                return await readQzoneComments((action, params) => bridge.guardedConnectionCall(action, params), a.limit);
+            }
             if (bridge.deps.config.inject?.intercepting) throw new Error('journal_dry_run');
             const journal = journalFor(bridge);
             const ownerRequested = isOwnerStatusTurn(bridge, sessionId);
@@ -628,7 +632,7 @@ export function registerTools(ctx, bridge, connection, limits) {
             const a = args ?? {};
             const chatId = resolveChat(bridge, exec, undefined);
             const result = await lookImage(chatId, typeof a.path === 'string' ? a.path : '',
-                (level, message) => bridge.deps?.log?.(level, message));
+                (level, message) => bridge.deps?.log?.(level, message), 8_000);
             if (result?.error !== undefined)
                 return { ...result, ok: false };
             return { ok: true, description: result.text };

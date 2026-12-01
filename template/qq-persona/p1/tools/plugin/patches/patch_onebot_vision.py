@@ -47,7 +47,7 @@ TOOL_HOOK = """    register(defineTool({
             const a = args ?? {};
             const chatId = resolveChat(bridge, exec, undefined);
             const result = await lookImage(chatId, typeof a.path === 'string' ? a.path : '',
-                (level, message) => bridge.deps?.log?.(level, message));
+                (level, message) => bridge.deps?.log?.(level, message), 8_000);
             if (result?.error !== undefined)
                 return { ...result, ok: false };
             return { ok: true, description: result.text };
@@ -56,7 +56,25 @@ TOOL_HOOK = """    register(defineTool({
 """
 
 INBOUND_IMPORT_ANCHOR = "import { noteForAutoLearn } from './auto-learn.js';"
-INBOUND_IMPORT_NEW = INBOUND_IMPORT_ANCHOR + "\nimport { noteImage, lookImage, rememberImage, unseenImageAnnotation } from './vision.js';"
+INBOUND_IMPORT_NEW = INBOUND_IMPORT_ANCHOR + "\nimport { noteImage, lookImage, rememberImage, unseenImageAnnotation, describeImageReference, INBOUND_VISION_WAIT_MS } from './vision.js';"
+
+INBOUND_BODY_ANCHOR = "        const body = await this.ctx.buildBody(inbound.text, inbound.media, chatId, inbound.messageId);"
+INBOUND_BODY_HOOK = r"""        // [dsh-p1] Keep a direct image visible to private follow-ups during recognition.
+        const imageSettings = kind === 'private' && !inbound.catchup ? this.ctx.getSettings?.(chatId) : null;
+        const latestImage = imageSettings && inbound.media.findLast(ref => ref.kind === 'image');
+        const waitForVision = inbound.listeningBuffered && !inbound.listeningForcedRelease;
+        const imageArrival = latestImage ? { ref: latestImage, messageId: inbound.messageId, at: this.now(),
+            waitMs: waitForVision ? null : INBOUND_VISION_WAIT_MS } : null;
+        if (imageArrival) imageSettings.recentInboundImage = imageArrival;
+        const prepared = this.ctx.buildBody(inbound.text, inbound.media, chatId, inbound.messageId);
+        if (imageArrival) imageArrival.prepared = prepared;
+        const body = await prepared;
+        // An image-only bubble and its subsequent question need one reply.
+        if (imageArrival?.referenced && inbound.replyId === undefined && inbound.forwardId === undefined
+            && /^\s*(?:\[图片\]\s*)+$/.test(inbound.text)) return true;
+        const imageReference = imageSettings && inbound.media.length === 0 && inbound.forwardId === undefined
+            ? await describeImageReference(imageSettings.recentInboundImage, inbound.text, this.now(), inbound.replyId, waitForVision) : '';
+"""
 
 INBOUND_DECL_ANCHOR = "                settings.pendingImageRef = undefined;"
 INBOUND_DECL_NEW = INBOUND_DECL_ANCHOR + "\n                rememberImage(chatId, resolved.path);\n                let autoVision = false;"
@@ -76,7 +94,7 @@ INBOUND_ANNOTATE_NEW = """                // [dsh-p1] v2.09b: local vision — a
                 // noteImage, so this usually only pays the tail of it).
                 if (autoVision) {
                     try {
-                        const seen = await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message));
+                        const seen = await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message), photoWait);
                         if (seen && seen.text)
                             return '[图片:' + resolved.path + ']（你看过这张图，画的是：' + seen.text + '）';
                     }
@@ -98,6 +116,9 @@ def refresh_existing(tools_text: str, inbound_text: str) -> tuple[str, str]:
     if count != 1:
         raise SystemExit("qq_look description: expected one hook")
     tools_text = tools_text.replace("return { ok: false, error: result.error };", "return { ...result, ok: false };")
+    tools_text = tools_text.replace(
+        "(level, message) => bridge.deps?.log?.(level, message));\n            if (result?.error",
+        "(level, message) => bridge.deps?.log?.(level, message), 8_000);\n            if (result?.error")
     inbound_text, count = re.subn(r"import \{[^\n]*\} from './vision.js';", lambda _: INBOUND_IMPORT_NEW.split('\n')[-1], inbound_text)
     if count != 1:
         raise SystemExit("vision import: expected one hook")
@@ -111,6 +132,33 @@ def refresh_existing(tools_text: str, inbound_text: str) -> tuple[str, str]:
     inbound_text = inbound_text.replace(
         "return '[图片:' + resolved.path + ']（图里写着：「' + ocr + '」）';",
         "return unseenImageAnnotation(resolved.path, ocr);")
+    inbound_text = inbound_text.replace(
+        "const seenWithOcr = await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message));",
+        "const seenWithOcr = autoVision && await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message), photoWait);")
+    inbound_text = inbound_text.replace("const seenWithOcr = autoVision && await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message), INBOUND_VISION_WAIT_MS);",
+                                       "const seenWithOcr = autoVision && await lookImage(chatId, resolved.path, (level, message) => this.ctx.log(level, message), photoWait);")
+    inbound_text, upgraded = re.subn(
+        r"        // \[dsh-p1\] Keep a direct image visible.*?(?=        let quote = '';)",
+        lambda _: INBOUND_BODY_HOOK, inbound_text, count=1, flags=re.S)
+    if not upgraded:
+        inbound_text = replace_once(inbound_text, INBOUND_BODY_ANCHOR + "\n", INBOUND_BODY_HOOK, "image arrival context")
+    if "const content = [forward, quote, imageReference, body]" not in inbound_text:
+        inbound_text = replace_once(inbound_text, "const content = [forward, quote, body]", "const content = [forward, quote, imageReference, body]", "image reference prompt")
+    if "recentImage?.ref === ref" not in inbound_text:
+        anchor = "                rememberImage(chatId, resolved.path);"
+        inbound_text = replace_once(inbound_text, anchor, anchor + """
+                const recentImage = settings.recentInboundImage;
+                if (recentImage?.ref === ref) recentImage.path = resolved.path;""", "bind resolved image")
+    if "const photoWait = " not in inbound_text:
+        anchor = "                if (recentImage?.ref === ref) recentImage.path = resolved.path;"
+        inbound_text = replace_once(inbound_text, anchor, anchor + """
+                const photoWait = recentImage?.ref === ref ? recentImage.waitMs : INBOUND_VISION_WAIT_MS;""", "image wait budget")
+    if "recentImage.annotation = annotation" not in inbound_text:
+        anchor = "            const annotation = await this.resolveMediaRef(ref, chatId, messageId, { autoOcr });"
+        inbound_text = replace_once(inbound_text, anchor, anchor + """
+            const recentImage = ref.kind === 'image' && chatId.startsWith('private:') && this.ctx.getSettings(chatId).recentInboundImage;
+            if (recentImage?.ref === ref)
+                recentImage.annotation = annotation || '（刚才的图片读取失败，画面不可见）';""", "retain image annotation")
     return tools_text, inbound_text
 
 
@@ -163,15 +211,17 @@ def check() -> int:
     ok = DEST.exists() and read(DEST) == read(SRC)
     print("vision.js:", "ok" if ok else "MISSING")
     for name, path, needles in (
-        ("tools.js", TOOLS_JS, ["lookImage } from './vision.js'", "name: 'qq_look'"]),
+        ("tools.js", TOOLS_JS, ["lookImage } from './vision.js'", "name: 'qq_look'", "message), 8_000);"]),
         ("inbound.js", INBOUND, [
-            "noteImage, lookImage, rememberImage, unseenImageAnnotation } from './vision.js'",
+            "describeImageReference, INBOUND_VISION_WAIT_MS } from './vision.js'",
+            "waitMs: waitForVision ? null : INBOUND_VISION_WAIT_MS",
             "let autoVision = false;",
             "autoVision = noteImage(chatId, resolved.path,",
             "if (autoVision) {",
             "return unseenImageAnnotation(resolved.path, ocr);",
             "return unseenImageAnnotation(resolved.path);",
             "rememberImage(chatId, resolved.path);",
+            "const content = [forward, quote, imageReference, body]",
         ]),
     ):
         text = read(path)
